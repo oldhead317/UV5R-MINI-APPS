@@ -1,0 +1,8 @@
+{
+  "name": "GMRS AUDIT",
+  "title": "Channel Noise & Conflict Logger",
+  "version": "1.0",
+  "category": "Tools",
+  "description": "Receive-only sweep of the 8 GMRS On-Base channels (Ch 15-18, 1, 8, 11, 20) tracking avg/peak RSSI, activity hit %, and CLR/MOD/BSY conflict flags.",
+  "source": "gmrs_scan.c"
+}

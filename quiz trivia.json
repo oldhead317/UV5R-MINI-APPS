@@ -1,0 +1,9 @@
+{
+  "name": "QUIZ TRIVIA",
+  "title": "Survival & Radio Trivia",
+  "version": "1.0",
+  "category": "Games",
+  "quiet": true,
+  "description": "20-question multiple-choice quiz covering FM 21-76 survival, MARCH trauma, GMRS channels/rules, and ham Technician basics with streaks, beeps, and DAY/RED NV modes.",
+  "source": "trivia.c"
+}

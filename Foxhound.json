@@ -1,0 +1,8 @@
+{
+  "name": "FOX LOGGER",
+  "title": "Foxhunt Bearing Logger",
+  "version": "1.0",
+  "category": "Tools",
+  "description": "Live RSSI meter with peak hold paired with a 3-stop compass bearing logger, back-azimuth readout, spread quality check, and DAY/RED NV modes.",
+  "source": "foxhunt.c"
+}

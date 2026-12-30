@@ -1,0 +1,8 @@
+{
+  "name": "FM PRESETS",
+  "title": "FM Broadcast Radio Presets",
+  "version": "1.4",
+  "category": "Listen",
+  "description": "64-108 MHz FM broadcast radio with 10 persistent keypad presets (0-9), duplicate-frame RDS PS filter, quiet 90s CT clock capture, parked VFO reminder, and red night-vision toggle.",
+  "source": "fm_presets.c"
+}

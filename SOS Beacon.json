@@ -1,0 +1,8 @@
+{
+  "name": "SOS BEACON",
+  "title": "Rule-of-3s / SOS Beacon",
+  "version": "1.0",
+  "category": "Tools",
+  "description": "Visual full-screen strobe with optional non-blocking beep cadence: Morse SOS, Rule-of-3s distress blasts, or slow marker pulse. Defaults muted with DAY and RED NV modes.",
+  "source": "sos_beacon.c"
+}

@@ -1,0 +1,8 @@
+{
+  "name": "PACE WATCH",
+  "title": "Check-In Watchdog",
+  "version": "1.0",
+  "category": "Tools",
+  "description": "Roll-call countdown (15/30/60 min) with 2-min amber warning, flashing overdue alert, GMRS Ch 1-8 selector, PACE tier display, 3-entry check-in log, and DAY/RED NV modes.",
+  "source": "pace_watch.c"
+}
