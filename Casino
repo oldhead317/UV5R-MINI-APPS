@@ -1,0 +1,1454 @@
+/*
+ * casino.c - 5-in-1 Card & Table Casino (v1.1)
+ * Games: Blackjack, Video Poker (J+), Baccarat, Roulette, Craps
+ * Target: Baofeng UV-5R Mini (Open-UV5R-Mini firmware)
+ *
+ * Strictly freestanding C:
+ *   - No <string.h>, no memcpy/memset, no printf, no floats.
+ *   - Shared persistent bankroll via SYS_FEATURE_STORE (unique key/magic).
+ *   - Conservative flash saves (on settlement/rebuy or leave, 5 s cooldown).
+ */
+
+#include "app/userapp.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#define APP_VERSION "1.1"
+
+/* --- Unique persistent store layout (distinct from fm_presets.c) --- */
+#define STORE_KEY         0x4341534Eu /* "CASN" */
+#define STORE_MAGIC       0x43484950u /* "CHIP" */
+#define START_CHIPS       1000u
+#define STORE_COOLDOWN_MS 5000u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t chips;
+    uint32_t hands;
+    uint32_t wins;
+} CasinoStore_t;
+
+/* --- App screens --- */
+enum {
+    SCR_MENU = 0,
+    SCR_BJ,
+    SCR_VP,
+    SCR_BAC,
+    SCR_ROU,
+    SCR_CRAPS
+};
+
+/* --- Blackjack / Video Poker / Baccarat phases --- */
+enum { BJ_IDLE = 0, BJ_PLAY, BJ_DONE };
+enum { VP_IDLE = 0, VP_HOLD, VP_DONE };
+enum { BAC_IDLE = 0, BAC_DONE };
+enum { BET_PLAYER = 0, BET_BANKER, BET_TIE };
+
+/* --- Roulette bet types (mapped to keys 1-9, 0) --- */
+enum {
+    ROU_GREEN = 0,
+    ROU_RED,
+    ROU_BLACK,
+    ROU_ODD,
+    ROU_EVEN,
+    ROU_LOW,
+    ROU_HIGH,
+    ROU_DOZ1,
+    ROU_DOZ2,
+    ROU_DOZ3
+};
+
+static const char *const k_rou_labels[10] = {
+    "0:GRN 35:1", "1:RED 1:1",  "2:BLK 1:1",  "3:ODD 1:1",  "4:EVN 1:1",
+    "5:1-18 1:1", "6:19-36 1:1","7:1ST12 2:1","8:2ND12 2:1","9:3RD12 2:1"
+};
+
+/* --- Single-zero European wheel order --- */
+static const uint8_t k_rou_wheel[37] = {
+     0, 32, 15, 19,  4, 21,  2, 25, 17, 34,  6, 27, 13, 36, 11, 30,  8, 23, 10,
+     5, 24, 16, 33,  1, 20, 14, 31,  9, 22, 18, 29,  7, 28, 12, 35,  3, 26
+};
+
+/* --- Bet tiers --- */
+static const uint16_t k_bets[7] = { 5u, 10u, 25u, 50u, 100u, 250u, 500u };
+
+/* --- Jacks or Better payout multipliers (total return incl. bet) --- */
+static const uint16_t k_vp_mult[10] = {
+    0u, 1u, 2u, 3u, 4u, 6u, 9u, 25u, 50u, 250u
+};
+static const char *const k_vp_names[10] = {
+    "NO WIN", "JACKS+", "2 PAIR", "3 KIND", "STRAIGHT",
+    "FLUSH", "FULL HSE", "4 KIND", "STR FLSH", "ROYAL FL"
+};
+
+/* --- Color palette --- */
+typedef struct {
+    uint16_t bg;
+    uint16_t bar;
+    uint16_t text;
+    uint16_t dim;
+    uint16_t accent;
+    uint16_t warn;
+    uint16_t card_bg;
+    uint16_t card_bdr;
+    uint16_t suit_blk;
+    uint16_t suit_red;
+    uint16_t back_bg;
+    uint16_t green_bg;
+} Palette_t;
+
+static Palette_t get_pal(bool red_nv)
+{
+    Palette_t p;
+    if (red_nv) {
+        p.bg       = RGB565(0, 0, 0);
+        p.bar      = RGB565(56, 0, 0);
+        p.text     = RGB565(255, 68, 68);
+        p.dim      = RGB565(145, 28, 28);
+        p.accent   = RGB565(255, 130, 90);
+        p.warn     = RGB565(255, 180, 90);
+        p.card_bg  = RGB565(34, 4, 4);
+        p.card_bdr = RGB565(160, 32, 32);
+        p.suit_blk = RGB565(220, 56, 56);
+        p.suit_red = RGB565(255, 130, 110);
+        p.back_bg  = RGB565(72, 0, 0);
+        p.green_bg = RGB565(88, 18, 18);
+    } else {
+        p.bg       = RGB565(8, 24, 14);
+        p.bar      = RGB565(20, 48, 28);
+        p.text     = RGB565(240, 244, 232);
+        p.dim      = RGB565(135, 165, 140);
+        p.accent   = RGB565(120, 235, 135);
+        p.warn     = RGB565(255, 205, 70);
+        p.card_bg  = RGB565(245, 240, 224);
+        p.card_bdr = RGB565(90, 96, 86);
+        p.suit_blk = RGB565(20, 24, 28);
+        p.suit_red = RGB565(210, 32, 32);
+        p.back_bg  = RGB565(28, 62, 110);
+        p.green_bg = RGB565(22, 130, 52);
+    }
+    return p;
+}
+
+/* --- Freestanding memory & formatting helpers --- */
+static void c_zero(void *dst, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    while (n-- > 0u) {
+        *d++ = 0u;
+    }
+}
+
+static void c_copy_str(char *dst, const char *src, size_t max_len)
+{
+    size_t i = 0u;
+    while (i + 1u < max_len && src[i] != '\0') {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static char *c_append_str(char *out, const char *src)
+{
+    while (*src != '\0') {
+        *out++ = *src++;
+    }
+    *out = '\0';
+    return out;
+}
+
+static char *c_append_u32(char *out, uint32_t v)
+{
+    char tmp[11];
+    int n = 0;
+    if (v == 0u) {
+        *out++ = '0';
+        *out = '\0';
+        return out;
+    }
+    while (v > 0u && n < 10) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n > 0) {
+        *out++ = tmp[--n];
+    }
+    *out = '\0';
+    return out;
+}
+
+/* --- State --- */
+static const StorageFeature_t *s_store_api;
+static CasinoStore_t s_store;
+static uint8_t  s_store_dirty;
+static uint32_t s_last_save_ms;
+
+static uint8_t  s_screen;
+static uint8_t  s_red_nv;
+static uint8_t  s_dirty;
+static uint8_t  s_bet_idx;
+static uint8_t  s_deck[52];
+static uint8_t  s_deck_pos;
+
+/* Blackjack */
+static uint8_t  s_bj_phase;
+static uint8_t  s_bj_p[9];
+static uint8_t  s_bj_d[9];
+static uint8_t  s_bj_pn;
+static uint8_t  s_bj_dn;
+static uint32_t s_bj_bet;
+
+/* Video Poker */
+static uint8_t  s_vp_phase;
+static uint8_t  s_vp_c[5];
+static uint8_t  s_vp_hold[5];
+static uint8_t  s_vp_rank;
+static uint32_t s_vp_bet;
+
+/* Baccarat */
+static uint8_t  s_bac_phase;
+static uint8_t  s_bac_bet_side;
+static uint8_t  s_bac_p[3];
+static uint8_t  s_bac_b[3];
+static uint8_t  s_bac_pn;
+static uint8_t  s_bac_bn;
+static uint32_t s_bac_bet;
+
+/* Roulette */
+static uint8_t  s_rou_bet_type;
+static uint8_t  s_rou_idx;
+static uint8_t  s_rou_spinning;
+static uint8_t  s_rou_steps_left;
+static uint16_t s_rou_step_ms;
+static uint32_t s_rou_next_ms;
+static uint32_t s_rou_bet;
+
+/* Craps */
+static uint8_t  s_cr_side; /* 0 = PASS, 1 = DON'T PASS */
+static uint8_t  s_cr_point;
+static uint8_t  s_cr_d1;
+static uint8_t  s_cr_d2;
+static uint8_t  s_cr_target_d1;
+static uint8_t  s_cr_target_d2;
+static uint8_t  s_cr_rolling;
+static uint8_t  s_cr_frames;
+static uint16_t s_cr_step_ms;
+static uint32_t s_cr_next_ms;
+static uint32_t s_cr_bet;
+
+/* Status line */
+static char s_msg[22];
+
+/* --- Persistent bankroll helpers --- */
+static void flush_store(uint32_t now, bool force)
+{
+    if (!s_store_dirty || !s_store_api) {
+        return;
+    }
+    if (!force && s_last_save_ms != 0u && (now - s_last_save_ms) < STORE_COOLDOWN_MS) {
+        return;
+    }
+    s_store.magic = STORE_MAGIC;
+    s_store_api->save(STORE_KEY, &s_store, sizeof(s_store));
+    s_store_dirty  = 0u;
+    s_last_save_ms = now;
+}
+
+static void mark_settled(bool won)
+{
+    s_store.hands++;
+    if (won) {
+        s_store.wins++;
+    }
+    s_store_dirty = 1u;
+}
+
+static uint32_t current_bet(void)
+{
+    uint32_t b = k_bets[s_bet_idx];
+    if (s_store.chips > 0u && b > s_store.chips) {
+        return s_store.chips;
+    }
+    return b;
+}
+
+/* --- Deck helpers --- */
+static void deck_shuffle(void)
+{
+    for (uint8_t i = 0u; i < 52u; i++) {
+        s_deck[i] = i;
+    }
+    for (int i = 51; i > 0; i--) {
+        uint32_t j = Random((uint32_t)(i + 1));
+        uint8_t t = s_deck[i];
+        s_deck[i] = s_deck[j];
+        s_deck[j] = t;
+    }
+    s_deck_pos = 0u;
+}
+
+static uint8_t deck_draw(void)
+{
+    if (s_deck_pos >= 52u) {
+        deck_shuffle();
+    }
+    return s_deck[s_deck_pos++];
+}
+
+/* --- Shared UI chrome --- */
+static void draw_header(const char *title, const Palette_t *p)
+{
+    char buf[16];
+    char *o = buf;
+    ST7735S_FillRect(0, 0, 128, 12, p->bar);
+    UI_PrintString(title, 2, 2, p->text, p->bar, 1);
+    *o++ = '$';
+    *o = '\0';
+    o = c_append_u32(o, s_store.chips);
+    int len = (int)(o - buf);
+    int x = 126 - len * 6;
+    if (x < 60) {
+        x = 60;
+    }
+    UI_PrintString(buf, (uint8_t)x, 2, p->accent, p->bar, 1);
+}
+
+static void draw_footer(const char *txt, const Palette_t *p)
+{
+    ST7735S_FillRect(0, 117, 128, 11, p->bar);
+    UI_PrintString(txt, 2, 119, p->text, p->bar, 1);
+}
+
+/* --- Card rendering (22 x 30 px) --- */
+static void draw_suit_pip(uint8_t x, uint8_t y, uint8_t suit, uint16_t col)
+{
+    if (suit == 0u) {
+        ST7735S_FillRect(x + 2, y + 0, 1, 1, col);
+        ST7735S_FillRect(x + 1, y + 1, 3, 2, col);
+        ST7735S_FillRect(x + 0, y + 2, 5, 1, col);
+        ST7735S_FillRect(x + 2, y + 3, 1, 2, col);
+    } else if (suit == 1u) {
+        ST7735S_FillRect(x + 0, y + 0, 2, 2, col);
+        ST7735S_FillRect(x + 3, y + 0, 2, 2, col);
+        ST7735S_FillRect(x + 0, y + 1, 5, 2, col);
+        ST7735S_FillRect(x + 1, y + 3, 3, 1, col);
+        ST7735S_FillRect(x + 2, y + 4, 1, 1, col);
+    } else if (suit == 2u) {
+        ST7735S_FillRect(x + 2, y + 0, 1, 5, col);
+        ST7735S_FillRect(x + 1, y + 1, 3, 3, col);
+        ST7735S_FillRect(x + 0, y + 2, 5, 1, col);
+    } else {
+        ST7735S_FillRect(x + 1, y + 0, 3, 2, col);
+        ST7735S_FillRect(x + 0, y + 2, 5, 2, col);
+        ST7735S_FillRect(x + 2, y + 3, 1, 2, col);
+    }
+}
+
+static void draw_card(uint8_t x, uint8_t y, uint8_t card, bool hidden, const Palette_t *p)
+{
+    static const char *const k_ranks[13] = {
+        "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"
+    };
+    static const char k_suits[4] = { 'S', 'H', 'D', 'C' };
+
+    ST7735S_FillRect(x, y, 22, 30, p->card_bdr);
+    if (hidden) {
+        ST7735S_FillRect(x + 1, y + 1, 20, 28, p->back_bg);
+        ST7735S_FillRect(x + 3, y + 3, 16, 24, p->card_bdr);
+        ST7735S_FillRect(x + 4, y + 4, 14, 22, p->back_bg);
+        return;
+    }
+
+    uint8_t r = card % 13u;
+    uint8_t s = card / 13u;
+    uint16_t fg = (s == 1u || s == 2u) ? p->suit_red : p->suit_blk;
+    char sb[2];
+    sb[0] = k_suits[s];
+    sb[1] = '\0';
+
+    ST7735S_FillRect(x + 1, y + 1, 20, 28, p->card_bg);
+    UI_PrintString(k_ranks[r], (uint8_t)(x + 3), (uint8_t)(y + 3), fg, p->card_bg, 1);
+    draw_suit_pip((uint8_t)(x + 8), (uint8_t)(y + 13), s, fg);
+    UI_PrintString(sb, (uint8_t)(x + 13), (uint8_t)(y + 20), fg, p->card_bg, 1);
+}
+
+/* ============================================================================
+ * GAME 1: BLACKJACK
+ * ============================================================================ */
+static uint8_t bj_total(const uint8_t *hand, uint8_t n)
+{
+    uint8_t total = 0u;
+    uint8_t aces = 0u;
+    for (uint8_t i = 0u; i < n; i++) {
+        uint8_t r = hand[i] % 13u;
+        if (r <= 7u) {
+            total += (uint8_t)(r + 2u);
+        } else if (r <= 11u) {
+            total += 10u;
+        } else {
+            total += 11u;
+            aces++;
+        }
+    }
+    while (total > 21u && aces > 0u) {
+        total -= 10u;
+        aces--;
+    }
+    return total;
+}
+
+static void bj_settle(void)
+{
+    uint8_t pt = bj_total(s_bj_p, s_bj_pn);
+    uint8_t dt = bj_total(s_bj_d, s_bj_dn);
+    bool p_nat = (s_bj_pn == 2u && pt == 21u);
+    bool d_nat = (s_bj_dn == 2u && dt == 21u);
+
+    s_bj_phase = BJ_DONE;
+    if (p_nat && d_nat) {
+        s_store.chips += s_bj_bet;
+        c_copy_str(s_msg, "PUSH - BOTH NAT 21", sizeof(s_msg));
+        mark_settled(false);
+    } else if (p_nat) {
+        uint32_t win = (s_bj_bet * 3u) / 2u;
+        s_store.chips += s_bj_bet + win;
+        c_copy_str(s_msg, "BLACKJACK! PAYS 3:2", sizeof(s_msg));
+        mark_settled(true);
+    } else if (d_nat) {
+        c_copy_str(s_msg, "DEALER BLACKJACK", sizeof(s_msg));
+        mark_settled(false);
+    } else if (pt > 21u) {
+        c_copy_str(s_msg, "BUST - YOU LOSE", sizeof(s_msg));
+        mark_settled(false);
+    } else if (dt > 21u) {
+        s_store.chips += s_bj_bet * 2u;
+        c_copy_str(s_msg, "DEALER BUST - WIN!", sizeof(s_msg));
+        mark_settled(true);
+    } else if (pt > dt) {
+        s_store.chips += s_bj_bet * 2u;
+        c_copy_str(s_msg, "YOU WIN!", sizeof(s_msg));
+        mark_settled(true);
+    } else if (pt < dt) {
+        c_copy_str(s_msg, "DEALER WINS", sizeof(s_msg));
+        mark_settled(false);
+    } else {
+        s_store.chips += s_bj_bet;
+        c_copy_str(s_msg, "PUSH - BET RETURNED", sizeof(s_msg));
+        mark_settled(false);
+    }
+}
+
+static void bj_dealer_play(void)
+{
+    while (bj_total(s_bj_d, s_bj_dn) < 17u && s_bj_dn < 9u) {
+        s_bj_d[s_bj_dn++] = deck_draw();
+    }
+    bj_settle();
+}
+
+static void bj_deal(void)
+{
+    if (s_store.chips == 0u) {
+        c_copy_str(s_msg, "NO CHIPS - EXIT MENU", sizeof(s_msg));
+        return;
+    }
+    if (s_deck_pos > 36u) {
+        deck_shuffle();
+    }
+    s_bj_bet = current_bet();
+    s_store.chips -= s_bj_bet;
+    s_bj_pn = 0u;
+    s_bj_dn = 0u;
+    s_bj_p[s_bj_pn++] = deck_draw();
+    s_bj_d[s_bj_dn++] = deck_draw();
+    s_bj_p[s_bj_pn++] = deck_draw();
+    s_bj_d[s_bj_dn++] = deck_draw();
+    s_bj_phase = BJ_PLAY;
+    c_copy_str(s_msg, "1:HIT 2:STD 3:DBL", sizeof(s_msg));
+
+    if (bj_total(s_bj_p, s_bj_pn) == 21u || bj_total(s_bj_d, s_bj_dn) == 21u) {
+        bj_settle();
+    }
+}
+
+static void bj_key(KEY_Code_t k)
+{
+    if (s_bj_phase == BJ_PLAY) {
+        if (k == KEY_ACT_MENU || k == KEY_1) {
+            if (s_bj_pn < 9u) {
+                s_bj_p[s_bj_pn++] = deck_draw();
+            }
+            uint8_t pt = bj_total(s_bj_p, s_bj_pn);
+            if (pt > 21u) {
+                bj_settle();
+            } else if (pt == 21u) {
+                bj_dealer_play();
+            }
+        } else if (k == KEY_ACT_DOWN || k == KEY_2) {
+            bj_dealer_play();
+        } else if ((k == KEY_ACT_UP || k == KEY_3) &&
+                   s_bj_pn == 2u && s_store.chips >= s_bj_bet) {
+            s_store.chips -= s_bj_bet;
+            s_bj_bet *= 2u;
+            s_bj_p[s_bj_pn++] = deck_draw();
+            if (bj_total(s_bj_p, s_bj_pn) > 21u) {
+                bj_settle();
+            } else {
+                bj_dealer_play();
+            }
+        }
+    } else {
+        if (k == KEY_ACT_MENU) {
+            bj_deal();
+        } else if (k == KEY_ACT_UP && s_bet_idx < 6u) {
+            s_bet_idx++;
+        } else if (k == KEY_ACT_DOWN && s_bet_idx > 0u) {
+            s_bet_idx--;
+        }
+    }
+}
+
+static void bj_draw(const Palette_t *p)
+{
+    char buf[22];
+    char *o;
+    draw_header("BLACKJACK", p);
+
+    o = c_append_str(buf, "DLR:");
+    if (s_bj_phase == BJ_PLAY) {
+        c_append_str(o, "?");
+    } else if (s_bj_dn > 0u) {
+        c_append_u32(o, bj_total(s_bj_d, s_bj_dn));
+    }
+    UI_PrintString(buf, 3, 15, p->dim, p->bg, 1);
+
+    o = c_append_str(buf, "BET:");
+    c_append_u32(o, (s_bj_phase == BJ_PLAY) ? s_bj_bet : current_bet());
+    UI_PrintString(buf, 68, 15, p->warn, p->bg, 1);
+
+    for (uint8_t i = 0u; i < s_bj_dn && i < 5u; i++) {
+        draw_card((uint8_t)(3 + i * 25), 25, s_bj_d[i], (s_bj_phase == BJ_PLAY && i == 1u), p);
+    }
+
+    o = c_append_str(buf, "YOU:");
+    if (s_bj_pn > 0u) {
+        c_append_u32(o, bj_total(s_bj_p, s_bj_pn));
+    }
+    UI_PrintString(buf, 3, 59, p->dim, p->bg, 1);
+
+    for (uint8_t i = 0u; i < s_bj_pn && i < 5u; i++) {
+        draw_card((uint8_t)(3 + i * 25), 69, s_bj_p[i], false, p);
+    }
+    if (s_bj_pn > 5u) {
+        UI_PrintString("+", 121, 79, p->warn, p->bg, 1);
+    }
+
+    UI_PrintString(s_msg, 2, 105, p->accent, p->bg, 1);
+    draw_footer((s_bj_phase == BJ_PLAY) ? "M/1:HIT 2:ST 3:DBL" : "M:DEAL U/D:BET EX:MN", p);
+}
+
+/* ============================================================================
+ * GAME 2: VIDEO POKER (Jacks or Better)
+ * ============================================================================ */
+static uint8_t vp_eval(const uint8_t c[5])
+{
+    uint8_t rc[13];
+    uint8_t sc[4];
+    c_zero(rc, sizeof(rc));
+    c_zero(sc, sizeof(sc));
+
+    for (int i = 0; i < 5; i++) {
+        rc[c[i] % 13u]++;
+        sc[c[i] / 13u]++;
+    }
+
+    bool flush = false;
+    for (int s = 0; s < 4; s++) {
+        if (sc[s] == 5u) {
+            flush = true;
+        }
+    }
+
+    bool straight = false;
+    for (int r = 0; r <= 8; r++) {
+        if (rc[r] && rc[r + 1] && rc[r + 2] && rc[r + 3] && rc[r + 4]) {
+            straight = true;
+        }
+    }
+    if (rc[12] && rc[0] && rc[1] && rc[2] && rc[3]) {
+        straight = true;
+    }
+
+    if (flush && straight && rc[8] && rc[9] && rc[10] && rc[11] && rc[12]) {
+        return 9u;
+    }
+    if (flush && straight) {
+        return 8u;
+    }
+
+    int pairs = 0;
+    bool trips = false;
+    bool quads = false;
+    bool hi_pair = false;
+    for (int r = 0; r < 13; r++) {
+        if (rc[r] == 4u) {
+            quads = true;
+        } else if (rc[r] == 3u) {
+            trips = true;
+        } else if (rc[r] == 2u) {
+            pairs++;
+            if (r >= 9) {
+                hi_pair = true;
+            }
+        }
+    }
+
+    if (quads) {
+        return 7u;
+    }
+    if (trips && pairs == 1) {
+        return 6u;
+    }
+    if (flush) {
+        return 5u;
+    }
+    if (straight) {
+        return 4u;
+    }
+    if (trips) {
+        return 3u;
+    }
+    if (pairs == 2) {
+        return 2u;
+    }
+    if (hi_pair) {
+        return 1u;
+    }
+    return 0u;
+}
+
+static void vp_deal(void)
+{
+    if (s_store.chips == 0u) {
+        c_copy_str(s_msg, "NO CHIPS - EXIT MENU", sizeof(s_msg));
+        return;
+    }
+    deck_shuffle();
+    s_vp_bet = current_bet();
+    s_store.chips -= s_vp_bet;
+    for (int i = 0; i < 5; i++) {
+        s_vp_c[i]    = deck_draw();
+        s_vp_hold[i] = 0u;
+    }
+    s_vp_rank  = 0u;
+    s_vp_phase = VP_HOLD;
+    c_copy_str(s_msg, "1-5 HOLD, M DRAW", sizeof(s_msg));
+}
+
+static void vp_draw_step(void)
+{
+    for (int i = 0; i < 5; i++) {
+        if (!s_vp_hold[i]) {
+            s_vp_c[i] = deck_draw();
+        }
+    }
+    s_vp_rank  = vp_eval(s_vp_c);
+    s_vp_phase = VP_DONE;
+
+    uint32_t payout = s_vp_bet * k_vp_mult[s_vp_rank];
+    s_store.chips += payout;
+    mark_settled(s_vp_rank >= 2u);
+
+    char *o = c_append_str(s_msg, k_vp_names[s_vp_rank]);
+    if (payout > 0u) {
+        o = c_append_str(o, " +");
+        c_append_u32(o, payout);
+    }
+}
+
+static void vp_key(KEY_Code_t k)
+{
+    if (s_vp_phase == VP_HOLD) {
+        int d = KEY_Digit(k);
+        if (d >= 1 && d <= 5) {
+            s_vp_hold[d - 1] = s_vp_hold[d - 1] ? 0u : 1u;
+        } else if (k == KEY_ACT_MENU) {
+            vp_draw_step();
+        }
+    } else {
+        if (k == KEY_ACT_MENU) {
+            vp_deal();
+        } else if (k == KEY_ACT_UP && s_bet_idx < 6u) {
+            s_bet_idx++;
+        } else if (k == KEY_ACT_DOWN && s_bet_idx > 0u) {
+            s_bet_idx--;
+        }
+    }
+}
+
+static void vp_draw(const Palette_t *p)
+{
+    char buf[22];
+    char *o;
+    draw_header("POKER J+", p);
+
+    UI_PrintString("RF:250 SF:50 4K:25", 2, 16, p->dim, p->bg, 1);
+    UI_PrintString("FH:9 FL:6 ST:4 3K:3", 2, 25, p->dim, p->bg, 1);
+
+    o = c_append_str(buf, "BET:");
+    c_append_u32(o, (s_vp_phase == VP_HOLD) ? s_vp_bet : current_bet());
+    UI_PrintString(buf, 2, 36, p->warn, p->bg, 1);
+
+    for (int i = 0; i < 5; i++) {
+        uint8_t x = (uint8_t)(3 + i * 25);
+        draw_card(x, 54, s_vp_c[i], (s_vp_phase == VP_IDLE), p);
+        if (s_vp_phase == VP_HOLD && s_vp_hold[i]) {
+            UI_PrintString("HLD", (uint8_t)(x + 2), 45, p->warn, p->bg, 1);
+        }
+        char idx[2];
+        idx[0] = (char)('1' + i);
+        idx[1] = '\0';
+        UI_PrintString(idx, (uint8_t)(x + 8), 87, p->dim, p->bg, 1);
+    }
+
+    UI_PrintString(s_msg, 2, 102, p->accent, p->bg, 1);
+    draw_footer((s_vp_phase == VP_HOLD) ? "1-5:HOLD M:DRAW" : "M:DEAL U/D:BET EX:MN", p);
+}
+
+/* ============================================================================
+ * GAME 3: BACCARAT (Punto Banco)
+ * ============================================================================ */
+static uint8_t bac_pt(uint8_t card)
+{
+    uint8_t r = card % 13u;
+    if (r <= 7u) {
+        return (uint8_t)(r + 2u);
+    }
+    if (r <= 11u) {
+        return 0u;
+    }
+    return 1u;
+}
+
+static uint8_t bac_total(const uint8_t *h, uint8_t n)
+{
+    uint8_t s = 0u;
+    for (uint8_t i = 0u; i < n; i++) {
+        s = (uint8_t)(s + bac_pt(h[i]));
+    }
+    return (uint8_t)(s % 10u);
+}
+
+static void bac_deal(void)
+{
+    if (s_store.chips == 0u) {
+        c_copy_str(s_msg, "NO CHIPS - EXIT MENU", sizeof(s_msg));
+        return;
+    }
+    if (s_deck_pos > 40u) {
+        deck_shuffle();
+    }
+    s_bac_bet = current_bet();
+    s_store.chips -= s_bac_bet;
+
+    s_bac_pn = 2u;
+    s_bac_bn = 2u;
+    s_bac_p[0] = deck_draw();
+    s_bac_b[0] = deck_draw();
+    s_bac_p[1] = deck_draw();
+    s_bac_b[1] = deck_draw();
+
+    uint8_t pv = bac_total(s_bac_p, s_bac_pn);
+    uint8_t bv = bac_total(s_bac_b, s_bac_bn);
+
+    if (pv < 8u && bv < 8u) {
+        bool p_drew = false;
+        uint8_t p3 = 0u;
+        if (pv <= 5u) {
+            s_bac_p[s_bac_pn] = deck_draw();
+            p3 = bac_pt(s_bac_p[s_bac_pn]);
+            s_bac_pn++;
+            p_drew = true;
+        }
+        if (!p_drew) {
+            if (bv <= 5u) {
+                s_bac_b[s_bac_bn++] = deck_draw();
+            }
+        } else {
+            bool b_draw = false;
+            if (bv <= 2u) {
+                b_draw = true;
+            } else if (bv == 3u && p3 != 8u) {
+                b_draw = true;
+            } else if (bv == 4u && p3 >= 2u && p3 <= 7u) {
+                b_draw = true;
+            } else if (bv == 5u && p3 >= 4u && p3 <= 7u) {
+                b_draw = true;
+            } else if (bv == 6u && (p3 == 6u || p3 == 7u)) {
+                b_draw = true;
+            }
+            if (b_draw) {
+                s_bac_b[s_bac_bn++] = deck_draw();
+            }
+        }
+    }
+
+    pv = bac_total(s_bac_p, s_bac_pn);
+    bv = bac_total(s_bac_b, s_bac_bn);
+    s_bac_phase = BAC_DONE;
+
+    uint32_t payout = 0u;
+    bool won = false;
+    if (pv > bv) {
+        if (s_bac_bet_side == BET_PLAYER) {
+            payout = s_bac_bet * 2u;
+            won = true;
+            c_copy_str(s_msg, "PLAYER WIN +", sizeof(s_msg));
+        } else {
+            c_copy_str(s_msg, "PLAYER WINS", sizeof(s_msg));
+        }
+    } else if (bv > pv) {
+        if (s_bac_bet_side == BET_BANKER) {
+            uint32_t profit = (s_bac_bet * 19u) / 20u;
+            payout = s_bac_bet + profit;
+            won = true;
+            c_copy_str(s_msg, "BANKER WIN +", sizeof(s_msg));
+        } else {
+            c_copy_str(s_msg, "BANKER WINS", sizeof(s_msg));
+        }
+    } else {
+        if (s_bac_bet_side == BET_TIE) {
+            payout = s_bac_bet * 9u;
+            won = true;
+            c_copy_str(s_msg, "TIE 8:1! +", sizeof(s_msg));
+        } else {
+            payout = s_bac_bet;
+            c_copy_str(s_msg, "TIE - PUSH", sizeof(s_msg));
+        }
+    }
+
+    s_store.chips += payout;
+    if (won) {
+        char *o = s_msg;
+        while (*o != '\0') {
+            o++;
+        }
+        c_append_u32(o, payout - s_bac_bet);
+    }
+    mark_settled(won);
+}
+
+static void bac_key(KEY_Code_t k)
+{
+    if (k == KEY_1) {
+        s_bac_bet_side = BET_PLAYER;
+    } else if (k == KEY_2) {
+        s_bac_bet_side = BET_BANKER;
+    } else if (k == KEY_3) {
+        s_bac_bet_side = BET_TIE;
+    } else if (k == KEY_ACT_UP && s_bet_idx < 6u) {
+        s_bet_idx++;
+    } else if (k == KEY_ACT_DOWN && s_bet_idx > 0u) {
+        s_bet_idx--;
+    } else if (k == KEY_ACT_MENU) {
+        bac_deal();
+    }
+}
+
+static void bac_draw(const Palette_t *p)
+{
+    char buf[22];
+    char *o;
+    draw_header("BACCARAT", p);
+
+    UI_PrintString("1:PLR", 2, 15, (s_bac_bet_side == BET_PLAYER) ? p->warn : p->dim, p->bg, 1);
+    UI_PrintString("2:BNK", 44, 15, (s_bac_bet_side == BET_BANKER) ? p->warn : p->dim, p->bg, 1);
+    UI_PrintString("3:TIE", 86, 15, (s_bac_bet_side == BET_TIE) ? p->warn : p->dim, p->bg, 1);
+
+    o = c_append_str(buf, "BET:");
+    o = c_append_u32(o, current_bet());
+    c_append_str(o, " (5% BNK)");
+    UI_PrintString(buf, 2, 26, p->text, p->bg, 1);
+
+    o = c_append_str(buf, "BNK:");
+    if (s_bac_phase == BAC_DONE) {
+        c_append_u32(o, bac_total(s_bac_b, s_bac_bn));
+    }
+    UI_PrintString(buf, 2, 41, p->dim, p->bg, 1);
+    for (uint8_t i = 0u; i < s_bac_bn && i < 3u; i++) {
+        draw_card((uint8_t)(2 + i * 24), 51, s_bac_b[i], false, p);
+    }
+
+    o = c_append_str(buf, "PLR:");
+    if (s_bac_phase == BAC_DONE) {
+        c_append_u32(o, bac_total(s_bac_p, s_bac_pn));
+    }
+    UI_PrintString(buf, 74, 41, p->dim, p->bg, 1);
+    for (uint8_t i = 0u; i < s_bac_pn && i < 3u; i++) {
+        if (i < 2u) {
+            draw_card((uint8_t)(76 + i * 24), 51, s_bac_p[i], false, p);
+        } else {
+            draw_card(88, 82, s_bac_p[i], false, p);
+        }
+    }
+
+    UI_PrintString(s_msg, 2, 105, p->accent, p->bg, 1);
+    draw_footer("1-3:SIDE M:DEAL U/D:$", p);
+}
+
+/* ============================================================================
+ * GAME 4: ROULETTE (Single-zero wheel animation)
+ * ============================================================================ */
+static bool rou_is_red(uint8_t n)
+{
+    static const uint8_t k_reds[18] = {
+        1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36
+    };
+    for (int i = 0; i < 18; i++) {
+        if (k_reds[i] == n) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rou_settle(void)
+{
+    uint8_t n = k_rou_wheel[s_rou_idx];
+    bool is_r = (n != 0u) && rou_is_red(n);
+    bool is_b = (n != 0u) && !is_r;
+    uint32_t mult = 0u;
+
+    if (s_rou_bet_type == ROU_GREEN && n == 0u) {
+        mult = 36u;
+    } else if (s_rou_bet_type == ROU_RED && is_r) {
+        mult = 2u;
+    } else if (s_rou_bet_type == ROU_BLACK && is_b) {
+        mult = 2u;
+    } else if (s_rou_bet_type == ROU_ODD && n != 0u && (n & 1u) != 0u) {
+        mult = 2u;
+    } else if (s_rou_bet_type == ROU_EVEN && n != 0u && (n & 1u) == 0u) {
+        mult = 2u;
+    } else if (s_rou_bet_type == ROU_LOW && n >= 1u && n <= 18u) {
+        mult = 2u;
+    } else if (s_rou_bet_type == ROU_HIGH && n >= 19u && n <= 36u) {
+        mult = 2u;
+    } else if (s_rou_bet_type == ROU_DOZ1 && n >= 1u && n <= 12u) {
+        mult = 3u;
+    } else if (s_rou_bet_type == ROU_DOZ2 && n >= 13u && n <= 24u) {
+        mult = 3u;
+    } else if (s_rou_bet_type == ROU_DOZ3 && n >= 25u && n <= 36u) {
+        mult = 3u;
+    }
+
+    uint32_t payout = s_rou_bet * mult;
+    s_store.chips += payout;
+    mark_settled(payout > 0u);
+
+    char *o = c_append_u32(s_msg, n);
+    if (n == 0u) {
+        o = c_append_str(o, " GRN ");
+    } else if (is_r) {
+        o = c_append_str(o, " RED ");
+    } else {
+        o = c_append_str(o, " BLK ");
+    }
+    if (payout > 0u) {
+        o = c_append_str(o, "WIN +");
+        c_append_u32(o, payout - s_rou_bet);
+    } else {
+        c_append_str(o, "LOSE");
+    }
+}
+
+static void rou_spin(uint32_t now)
+{
+    if (s_store.chips == 0u) {
+        c_copy_str(s_msg, "NO CHIPS - EXIT MENU", sizeof(s_msg));
+        return;
+    }
+    s_rou_bet        = current_bet();
+    s_store.chips   -= s_rou_bet;
+    s_rou_spinning   = 1u;
+    s_rou_steps_left = (uint8_t)(18u + Random(12u));
+    s_rou_step_ms    = 50u;
+    s_rou_next_ms    = now + s_rou_step_ms;
+    c_copy_str(s_msg, "SPINNING...", sizeof(s_msg));
+}
+
+static void rou_tick(uint32_t now)
+{
+    if (!s_rou_spinning || (int32_t)(now - s_rou_next_ms) < 0) {
+        return;
+    }
+    s_rou_idx = (uint8_t)((s_rou_idx + 1u) % 37u);
+    s_rou_steps_left--;
+    if (s_rou_steps_left == 0u) {
+        s_rou_spinning = 0u;
+        rou_settle();
+    } else {
+        if (s_rou_steps_left < 8u) {
+            s_rou_step_ms += 20u;
+        }
+        s_rou_next_ms = now + s_rou_step_ms;
+    }
+    s_dirty = 1u;
+}
+
+static void rou_key(KEY_Code_t k, uint32_t now)
+{
+    if (s_rou_spinning) {
+        return;
+    }
+    int d = KEY_Digit(k);
+    if (d >= 0 && d <= 9) {
+        s_rou_bet_type = (uint8_t)d;
+    } else if (k == KEY_ACT_UP && s_bet_idx < 6u) {
+        s_bet_idx++;
+    } else if (k == KEY_ACT_DOWN && s_bet_idx > 0u) {
+        s_bet_idx--;
+    } else if (k == KEY_ACT_MENU) {
+        rou_spin(now);
+    }
+}
+
+static void rou_draw(const Palette_t *p)
+{
+    char buf[22];
+    char *o;
+    draw_header("ROULETTE", p);
+
+    /* Center pointer arrow */
+    ST7735S_FillRect(60, 22, 8, 2, p->warn);
+    ST7735S_FillRect(62, 24, 4, 2, p->warn);
+    ST7735S_FillRect(63, 26, 2, 2, p->warn);
+
+    /* 5-pocket spinning ticker strip */
+    for (int i = -2; i <= 2; i++) {
+        uint8_t pi = (uint8_t)((s_rou_idx + 37 + i) % 37);
+        uint8_t n = k_rou_wheel[pi];
+        uint16_t bg = (n == 0u) ? p->green_bg : (rou_is_red(n) ? p->suit_red : RGB565(28, 30, 34));
+        if (p->bg == 0u) {
+            bg = (n == 0u) ? p->green_bg : (rou_is_red(n) ? RGB565(120, 20, 20) : RGB565(32, 8, 8));
+        }
+        uint8_t x = (uint8_t)(4 + (i + 2) * 24);
+        uint8_t h = (i == 0) ? 30u : 24u;
+        uint8_t y = (i == 0) ? 29u : 32u;
+        ST7735S_FillRect(x, y, 22, h, (i == 0) ? p->warn : p->card_bdr);
+        ST7735S_FillRect((uint8_t)(x + 1), (uint8_t)(y + 1), 20, (uint8_t)(h - 2), bg);
+
+        o = c_append_u32(buf, n);
+        int len = (int)(o - buf);
+        UI_PrintString(buf, (uint8_t)(x + 11 - len * 3), (uint8_t)(y + (h / 2) - 4), p->text, bg, 1);
+    }
+
+    /* Active bet readout */
+    o = c_append_str(buf, "BET:");
+    o = c_append_u32(o, current_bet());
+    c_append_str(o, " ON");
+    UI_PrintString(buf, 4, 65, p->dim, p->bg, 1);
+    UI_PrintString(k_rou_labels[s_rou_bet_type], 4, 76, p->warn, p->bg, 1);
+
+    UI_PrintString("1R 2B 3O 4E 5L 6H", 4, 88, p->dim, p->bg, 1);
+    UI_PrintString("7-9:DOZ  0:GRN 0", 4, 96, p->dim, p->bg, 1);
+
+    UI_PrintString(s_msg, 2, 106, p->accent, p->bg, 1);
+    draw_footer("0-9:BET M:SPIN U/D:$", p);
+}
+
+/* ============================================================================
+ * GAME 5: CRAPS (Pass / Don't Pass with two animated pixel dice)
+ * ============================================================================ */
+static void draw_die(uint8_t x, uint8_t y, uint8_t val, const Palette_t *p)
+{
+    ST7735S_FillRect(x, y, 30, 30, p->card_bdr);
+    ST7735S_FillRect((uint8_t)(x + 2), (uint8_t)(y + 2), 26, 26, p->card_bg);
+
+    uint16_t pip = p->suit_blk;
+    uint8_t cx = (uint8_t)(x + 13);
+    uint8_t cy = (uint8_t)(y + 13);
+    uint8_t lx = (uint8_t)(x + 6);
+    uint8_t rx = (uint8_t)(x + 20);
+    uint8_t ty = (uint8_t)(y + 6);
+    uint8_t by = (uint8_t)(y + 20);
+
+    if (val == 1u || val == 3u || val == 5u) {
+        ST7735S_FillRect(cx, cy, 4, 4, pip);
+    }
+    if (val >= 2u) {
+        ST7735S_FillRect(lx, ty, 4, 4, pip);
+        ST7735S_FillRect(rx, by, 4, 4, pip);
+    }
+    if (val >= 4u) {
+        ST7735S_FillRect(rx, ty, 4, 4, pip);
+        ST7735S_FillRect(lx, by, 4, 4, pip);
+    }
+    if (val == 6u) {
+        ST7735S_FillRect(lx, cy, 4, 4, pip);
+        ST7735S_FillRect(rx, cy, 4, 4, pip);
+    }
+}
+
+static void craps_settle(void)
+{
+    uint8_t sum = (uint8_t)(s_cr_d1 + s_cr_d2);
+    char *o;
+
+    if (s_cr_point == 0u) {
+        /* Come-out roll */
+        if (sum == 7u || sum == 11u) {
+            if (s_cr_side == 0u) {
+                s_store.chips += s_cr_bet * 2u;
+                o = c_append_u32(s_msg, sum);
+                c_append_str(o, " PASS WIN!");
+                mark_settled(true);
+            } else {
+                o = c_append_u32(s_msg, sum);
+                c_append_str(o, " DONT LOSE");
+                mark_settled(false);
+            }
+        } else if (sum == 2u || sum == 3u) {
+            if (s_cr_side == 1u) {
+                s_store.chips += s_cr_bet * 2u;
+                o = c_append_u32(s_msg, sum);
+                c_append_str(o, " DONT WIN!");
+                mark_settled(true);
+            } else {
+                o = c_append_u32(s_msg, sum);
+                c_append_str(o, " CRAPS LOSE");
+                mark_settled(false);
+            }
+        } else if (sum == 12u) {
+            if (s_cr_side == 1u) {
+                s_store.chips += s_cr_bet;
+                c_copy_str(s_msg, "12 BAR - PUSH", sizeof(s_msg));
+                mark_settled(false);
+            } else {
+                c_copy_str(s_msg, "12 CRAPS - LOSE", sizeof(s_msg));
+                mark_settled(false);
+            }
+        } else {
+            s_cr_point = sum;
+            o = c_append_str(s_msg, "POINT IS ");
+            c_append_u32(o, sum);
+        }
+    } else {
+        /* Point phase */
+        if (sum == s_cr_point) {
+            if (s_cr_side == 0u) {
+                s_store.chips += s_cr_bet * 2u;
+                o = c_append_u32(s_msg, sum);
+                c_append_str(o, " HIT PT - WIN!");
+                mark_settled(true);
+            } else {
+                o = c_append_u32(s_msg, sum);
+                c_append_str(o, " HIT PT - LOSE");
+                mark_settled(false);
+            }
+            s_cr_point = 0u;
+        } else if (sum == 7u) {
+            if (s_cr_side == 1u) {
+                s_store.chips += s_cr_bet * 2u;
+                c_copy_str(s_msg, "7 OUT - DONT WIN!", sizeof(s_msg));
+                mark_settled(true);
+            } else {
+                c_copy_str(s_msg, "7 OUT - LOSE", sizeof(s_msg));
+                mark_settled(false);
+            }
+            s_cr_point = 0u;
+        } else {
+            o = c_append_str(s_msg, "ROLLED ");
+            o = c_append_u32(o, sum);
+            c_append_str(o, " - ROLL!");
+        }
+    }
+}
+
+static void craps_roll(uint32_t now)
+{
+    if (s_cr_point == 0u) {
+        if (s_store.chips == 0u) {
+            c_copy_str(s_msg, "NO CHIPS - EXIT MENU", sizeof(s_msg));
+            return;
+        }
+        s_cr_bet = current_bet();
+        s_store.chips -= s_cr_bet;
+    }
+    s_cr_target_d1 = (uint8_t)(1u + Random(6u));
+    s_cr_target_d2 = (uint8_t)(1u + Random(6u));
+    s_cr_rolling   = 1u;
+    s_cr_frames    = 9u;
+    s_cr_step_ms   = 55u;
+    s_cr_next_ms   = now + s_cr_step_ms;
+    c_copy_str(s_msg, "ROLLING...", sizeof(s_msg));
+}
+
+static void craps_tick(uint32_t now)
+{
+    if (!s_cr_rolling || (int32_t)(now - s_cr_next_ms) < 0) {
+        return;
+    }
+    s_cr_frames--;
+    if (s_cr_frames == 0u) {
+        s_cr_rolling = 0u;
+        s_cr_d1      = s_cr_target_d1;
+        s_cr_d2      = s_cr_target_d2;
+        craps_settle();
+    } else {
+        s_cr_d1 = (uint8_t)(1u + Random(6u));
+        s_cr_d2 = (uint8_t)(1u + Random(6u));
+        s_cr_step_ms += 8u;
+        s_cr_next_ms = now + s_cr_step_ms;
+    }
+    s_dirty = 1u;
+}
+
+static void craps_key(KEY_Code_t k, uint32_t now)
+{
+    if (s_cr_rolling) {
+        return;
+    }
+    if (s_cr_point == 0u) {
+        if (k == KEY_1) {
+            s_cr_side = 0u;
+        } else if (k == KEY_2) {
+            s_cr_side = 1u;
+        } else if (k == KEY_ACT_UP && s_bet_idx < 6u) {
+            s_bet_idx++;
+        } else if (k == KEY_ACT_DOWN && s_bet_idx > 0u) {
+            s_bet_idx--;
+        }
+    }
+    if (k == KEY_ACT_MENU) {
+        craps_roll(now);
+    }
+}
+
+static void craps_draw(const Palette_t *p)
+{
+    char buf[22];
+    char *o;
+    draw_header("CRAPS", p);
+
+    UI_PrintString("1:PASS", 4, 15, (s_cr_side == 0u) ? p->warn : p->dim, p->bg, 1);
+    UI_PrintString("2:DONT PASS", 54, 15, (s_cr_side == 1u) ? p->warn : p->dim, p->bg, 1);
+
+    o = c_append_str(buf, "BET:");
+    c_append_u32(o, (s_cr_point == 0u) ? current_bet() : s_cr_bet);
+    UI_PrintString(buf, 4, 27, p->text, p->bg, 1);
+
+    if (s_cr_point > 0u) {
+        o = c_append_str(buf, "PT:");
+        c_append_u32(o, s_cr_point);
+        UI_PrintString(buf, 86, 27, p->warn, p->bg, 1);
+    } else {
+        UI_PrintString("COME OUT", 74, 27, p->accent, p->bg, 1);
+    }
+
+    draw_die(26, 44, s_cr_d1, p);
+    draw_die(72, 44, s_cr_d2, p);
+
+    o = c_append_str(buf, "SUM: ");
+    c_append_u32(o, (uint32_t)(s_cr_d1 + s_cr_d2));
+    UI_PrintString(buf, 42, 82, p->text, p->bg, 1);
+
+    UI_PrintString(s_msg, 2, 102, p->accent, p->bg, 1);
+    draw_footer((s_cr_point == 0u) ? "1-2:LINE M:ROLL U/D:$" : "M:ROLL AGAIN  EX:MN", p);
+}
+
+/* ============================================================================
+ * TOP-LEVEL MENU (5 Games)
+ * ============================================================================ */
+static void menu_draw(const Palette_t *p)
+{
+    char buf[22];
+    char *o;
+    draw_header("CASINO", p);
+
+    o = c_append_str(buf, "CHIPS: ");
+    c_append_u32(o, s_store.chips);
+    UI_PrintString(buf, 4, 16, p->accent, p->bg, 1);
+
+    o = c_append_str(buf, "BET:   ");
+    c_append_u32(o, current_bet());
+    UI_PrintString(buf, 4, 26, p->warn, p->bg, 1);
+
+    o = c_append_str(buf, "W:");
+    o = c_append_u32(o, s_store.wins);
+    o = c_append_str(o, " / H:");
+    c_append_u32(o, s_store.hands);
+    UI_PrintString(buf, 4, 36, p->dim, p->bg, 1);
+
+    ST7735S_FillRect(2, 46, 124, 1, p->bar);
+
+    UI_PrintString("1. BLACKJACK  (3:2)", 4, 50, p->text, p->bg, 1);
+    UI_PrintString("2. POKER      (J+)",  4, 60, p->text, p->bg, 1);
+    UI_PrintString("3. BACCARAT  (95%)",  4, 70, p->text, p->bg, 1);
+    UI_PrintString("4. ROULETTE  (35:1)", 4, 80, p->text, p->bg, 1);
+    UI_PrintString("5. CRAPS     (1:1)",  4, 90, p->text, p->bg, 1);
+
+    if (s_store.chips == 0u) {
+        UI_PrintString("0. REBUY 1000 CHIPS", 4, 103, p->warn, p->bg, 1);
+    } else {
+        UI_PrintString("UP/DN: BET   *: NV", 4, 103, p->dim, p->bg, 1);
+    }
+
+    draw_footer("1-5:PLAY  EX:EXIT", p);
+}
+
+/* --- USER_APP callbacks --- */
+static void enter(void)
+{
+    s_store_api = (const StorageFeature_t *)SYS_Feature(SYS_FEATURE_STORE, 1);
+    c_zero(&s_store, sizeof(s_store));
+
+    if (s_store_api &&
+        s_store_api->load(STORE_KEY, &s_store, sizeof(s_store)) == sizeof(s_store) &&
+        s_store.magic == STORE_MAGIC) {
+        /* Loaded existing bankroll */
+    } else {
+        c_zero(&s_store, sizeof(s_store));
+        s_store.magic = STORE_MAGIC;
+        s_store.chips = START_CHIPS;
+    }
+
+    s_store_dirty  = 0u;
+    s_last_save_ms = 0u;
+    s_screen       = SCR_MENU;
+    s_bet_idx      = 2u; /* 25 chips default */
+    s_bj_phase     = BJ_IDLE;
+    s_vp_phase     = VP_IDLE;
+    s_bac_phase    = BAC_IDLE;
+    s_bac_bet_side = BET_PLAYER;
+    s_rou_bet_type = ROU_RED;
+    s_rou_idx      = 0u;
+    s_rou_spinning = 0u;
+    s_cr_side      = 0u;
+    s_cr_point     = 0u;
+    s_cr_d1        = 3u;
+    s_cr_d2        = 4u;
+    s_cr_rolling   = 0u;
+    s_msg[0]       = '\0';
+    s_dirty        = 1u;
+
+    deck_shuffle();
+}
+
+static AppsResult_t key(KEY_Code_t k)
+{
+    uint32_t now = gAppsUptimeMs;
+
+    if (k == KEY_STAR) {
+        s_red_nv = s_red_nv ? 0u : 1u;
+        s_dirty  = 1u;
+        return APPS_STAY;
+    }
+
+    if (s_screen == SCR_MENU) {
+        if (k == KEY_ACT_EXIT) {
+            return APPS_EXIT;
+        }
+        if (k == KEY_1) {
+            s_screen   = SCR_BJ;
+            s_bj_phase = BJ_IDLE;
+            s_bj_pn    = 0u;
+            s_bj_dn    = 0u;
+            c_copy_str(s_msg, "PRESS M TO DEAL", sizeof(s_msg));
+        } else if (k == KEY_2) {
+            s_screen   = SCR_VP;
+            s_vp_phase = VP_IDLE;
+            c_copy_str(s_msg, "PRESS M TO DEAL", sizeof(s_msg));
+        } else if (k == KEY_3) {
+            s_screen    = SCR_BAC;
+            s_bac_phase = BAC_IDLE;
+            s_bac_pn    = 0u;
+            s_bac_bn    = 0u;
+            c_copy_str(s_msg, "PICK 1-3, M TO DEAL", sizeof(s_msg));
+        } else if (k == KEY_4) {
+            s_screen       = SCR_ROU;
+            s_rou_spinning = 0u;
+            c_copy_str(s_msg, "0-9 BET, M TO SPIN", sizeof(s_msg));
+        } else if (k == KEY_5) {
+            s_screen     = SCR_CRAPS;
+            s_cr_rolling = 0u;
+            c_copy_str(s_msg, "1-2 LINE, M TO ROLL", sizeof(s_msg));
+        } else if (k == KEY_ACT_UP && s_bet_idx < 6u) {
+            s_bet_idx++;
+        } else if (k == KEY_ACT_DOWN && s_bet_idx > 0u) {
+            s_bet_idx--;
+        } else if (k == KEY_0 && s_store.chips == 0u) {
+            s_store.chips = START_CHIPS;
+            s_store_dirty = 1u;
+            flush_store(now, false);
+        }
+        s_dirty = 1u;
+        return APPS_STAY;
+    }
+
+    if (k == KEY_ACT_EXIT) {
+        s_rou_spinning = 0u;
+        s_cr_rolling   = 0u;
+        s_screen       = SCR_MENU;
+        s_dirty        = 1u;
+        flush_store(now, false);
+        return APPS_STAY;
+    }
+
+    if (s_screen == SCR_BJ) {
+        bj_key(k);
+    } else if (s_screen == SCR_VP) {
+        vp_key(k);
+    } else if (s_screen == SCR_BAC) {
+        bac_key(k);
+    } else if (s_screen == SCR_ROU) {
+        rou_key(k, now);
+    } else if (s_screen == SCR_CRAPS) {
+        craps_key(k, now);
+    }
+
+    flush_store(now, false);
+    s_dirty = 1u;
+    return APPS_STAY;
+}
+
+static AppsResult_t tick(bool full)
+{
+    uint32_t now = gAppsUptimeMs;
+    flush_store(now, false);
+
+    if (s_screen == SCR_ROU) {
+        rou_tick(now);
+    } else if (s_screen == SCR_CRAPS) {
+        craps_tick(now);
+    }
+
+    if (full || s_dirty) {
+        Palette_t p = get_pal(s_red_nv != 0u);
+        ST7735S_FillRect(0, 0, 128, 128, p.bg);
+        if (s_screen == SCR_MENU) {
+            menu_draw(&p);
+        } else if (s_screen == SCR_BJ) {
+            bj_draw(&p);
+        } else if (s_screen == SCR_VP) {
+            vp_draw(&p);
+        } else if (s_screen == SCR_BAC) {
+            bac_draw(&p);
+        } else if (s_screen == SCR_ROU) {
+            rou_draw(&p);
+        } else if (s_screen == SCR_CRAPS) {
+            craps_draw(&p);
+        }
+        s_dirty = 0u;
+    }
+
+    return APPS_STAY;
+}
+
+static void leave(void)
+{
+    flush_store(gAppsUptimeMs, true);
+}
+
+USER_APP("CASINO", enter, key, tick, leave, "1-5 GAME, UP/DN BET, M PLAY, * NV");
