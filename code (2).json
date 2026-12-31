@@ -1,0 +1,9 @@
+{
+  "name": "INDY500",
+  "title": "Indy 500 Dual Watch",
+  "version": "1.0",
+  "category": "Listen",
+  "quiet": false,
+  "description": "2026 IndyCar / Indy 500 33-car scanner with priority dual-watch over Indy Radio, IMS PA, and Race Control, 2.5s hang timer, persistent preferences, and red night-vision mode.",
+  "source": "indy500.c"
+}
